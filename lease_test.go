@@ -799,21 +799,23 @@ func TestRenewExpiryRace(t *testing.T) {
 
 // checkAccounting asserts the conservation invariant of §18: while the pool
 // is open, available items plus active ordinary leases plus active TTL
-// leases equals capacity, at any point where the pool mutex is quiescent.
+// leases plus in-flight reclamations plus retired slots equals capacity, at
+// any point where the pool mutex is quiescent.
 func checkAccounting[T any](t *testing.T, p *Pool[T], capN int) {
 	t.Helper()
 	p.mu.Lock()
 
-	items, ordinary, leases, closed := len(p.items), p.ordinary, len(p.leases), p.closed
+	items, ordinary, leases := len(p.items), p.ordinary, len(p.leases)
+	reclaiming, retired, closed := p.reclaiming, p.retired, p.closed
 	p.mu.Unlock()
 
 	if closed {
 		return
 	}
 
-	if items+ordinary+leases != capN {
-		t.Errorf("accounting broken: items=%d ordinary=%d ttl=%d, want total %d",
-			items, ordinary, leases, capN)
+	if items+ordinary+leases+reclaiming+retired != capN {
+		t.Errorf("accounting broken: items=%d ordinary=%d ttl=%d reclaiming=%d retired=%d, want total %d",
+			items, ordinary, leases, reclaiming, retired, capN)
 	}
 }
 

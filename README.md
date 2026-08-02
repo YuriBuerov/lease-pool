@@ -48,13 +48,31 @@ if !lease.Renew(30 * time.Second) {
 }
 ```
 
+Reclaimer — reset, reprovision, or retire resources between leases; items
+return to circulation only after cleanup succeeds:
+
+```go
+p := pool.NewWithOptions(envs, pool.WithReclaimer(
+    func(e *Env, reason pool.ReclaimReason) (*Env, bool) {
+        if err := e.Reset(); err != nil {
+            return nil, false // retire the broken environment
+        }
+        return e, true
+    }))
+```
+
+The reason is `ReclaimReleased`, `ReclaimExpired`, or `ReclaimClosed`; on
+close the callback runs synchronously as a disposer and its result is
+ignored.
+
 ## Guarantees
 
 - At most `len(items)` active, valid leases at any time.
 - Blocked acquirers are served FIFO; released items are handed directly to
   the oldest waiter, so newcomers cannot barge.
 - No polling, no `time.Sleep`, and no internal goroutines beyond the
-  runtime's own timer callbacks.
+  runtime's own timer callbacks (plus, with `WithReclaimer`, one
+  short-lived goroutine per in-flight reclamation, bounded by capacity).
 - Exactly one terminal transition per TTL lease — release, expiry, or pool
   close — decided under one lock; a late `Lease.Release` after expiry
   returns `false` instead of corrupting capacity.

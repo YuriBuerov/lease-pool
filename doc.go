@@ -68,9 +68,32 @@
 //   - resources that cannot be fenced should be discarded and replaced on
 //     expiry rather than requeued.
 //
-// This package requeues the same value immediately on expiry, which is the
-// demonstration behavior, not a recommendation for unfenced production
-// resources.
+// By default the pool requeues the same value immediately on expiry, which
+// is demonstration behavior, not a recommendation for unfenced production
+// resources. Configure a reclaimer to change that.
+//
+// # Reclamation and disposal
+//
+// NewWithOptions(items, WithReclaimer(fn)) routes every item returning to
+// the pool — by release, expiry, or closure — through fn, so resources can
+// be reset, reprovisioned, or retired between leases:
+//
+//	p := pool.NewWithOptions(envs, pool.WithReclaimer(
+//		func(e *Env, reason pool.ReclaimReason) (*Env, bool) {
+//			if err := e.Reset(); err != nil {
+//				return nil, false // retire the broken environment
+//			}
+//			return e, true
+//		}))
+//
+// For released and expired items fn runs on its own short-lived goroutine
+// (at most capacity are in flight), outside the pool lock, and the item
+// becomes available to other acquirers only after fn returns it — the
+// expired-then-cleaned-then-requeued sequence recommended for real
+// resources. Returning false permanently retires the slot, reducing
+// effective capacity. Close calls fn synchronously for every item the pool
+// still owns, with reason ReclaimClosed, ignoring the result. See
+// WithReclaimer for the full contract.
 //
 // The zero value of Pool is an empty, open pool. A Pool must not be copied
 // after first use.

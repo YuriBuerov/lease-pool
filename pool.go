@@ -38,6 +38,18 @@ type Pool[T any] struct {
 	// newTimer lets tests substitute a deterministic timer implementation.
 	// nil means time.AfterFunc.
 	newTimer timerFactory
+
+	// reclaimer, when non-nil, intercepts every item returning to the pool
+	// (see WithReclaimer). Set only at construction, immutable afterwards,
+	// and therefore readable without the lock.
+	reclaimer func(T, ReclaimReason) (T, bool)
+
+	// reclaiming counts in-flight reclamation callbacks; retired counts
+	// slots the reclaimer removed permanently. Both guarded by mu, and both
+	// terms of the conservation invariant:
+	// items + ordinary + leases + reclaiming + retired == capacity.
+	reclaiming int
+	retired    int
 }
 
 // waiterState describes the terminal-or-queued state of a blocked acquirer.
@@ -207,6 +219,10 @@ func (p *Pool[T]) settleCancelled(w *waiter[T], ctx context.Context) (T, *Lease[
 // becomes available. Release never blocks beyond the pool mutex. After Close
 // it is a prompt no-op.
 //
+// When the pool was built with WithReclaimer, the item instead passes
+// through the reclaimer asynchronously and becomes available only after the
+// callback returns it.
+//
 // Release is valid only for an item obtained from a successful Acquire on
 // this pool and not yet released. Items from AcquireWithTTL must be returned
 // through Lease.Release instead. The pool cannot detect every misuse for an
@@ -229,7 +245,7 @@ func (p *Pool[T]) Release(item T) {
 
 	p.ordinary--
 
-	p.returnItemLocked(item)
+	p.reclaimLocked(item, ReclaimReleased)
 
 	p.mu.Unlock()
 }
@@ -241,6 +257,14 @@ func (p *Pool[T]) Release(item T) {
 // holders and does not call any method on T. It is safe to call concurrently
 // and repeatedly; calls after the first are no-ops. A closed pool cannot be
 // reopened.
+//
+// When the pool was built with WithReclaimer, the first Close additionally
+// invokes the reclaimer synchronously, with reason ReclaimClosed, for every
+// item the pool still owns, and returns only after those callbacks complete.
+// It does not wait for released- or expired-path reclamations already in
+// flight; when one finishes with a (value, true) result, the reclaimer is
+// invoked once more with ReclaimClosed to dispose the value the closed pool
+// can no longer accept.
 func (p *Pool[T]) Close() {
 	p.mu.Lock()
 
@@ -266,11 +290,22 @@ func (p *Pool[T]) Close() {
 
 	p.head, p.tail = nil, nil
 
+	// Collect everything the pool still owns so a configured reclaimer can
+	// dispose it once the critical section ends.
+	var disposables []T
+	if p.reclaimer != nil {
+		disposables = append(disposables, p.items...)
+	}
+
 	var timers []leaseTimer
 
 	for _, l := range p.leases {
 		timers = append(timers, l.timer)
 		close(l.done)
+
+		if p.reclaimer != nil {
+			disposables = append(disposables, l.value)
+		}
 	}
 
 	p.leases = nil
@@ -284,6 +319,12 @@ func (p *Pool[T]) Close() {
 	// to keep the critical section minimal.
 	for _, t := range timers {
 		t.Stop()
+	}
+
+	// Disposal callbacks run unlocked; their results are ignored because
+	// nothing returns to a closed pool.
+	for _, v := range disposables {
+		p.reclaimer(v, ReclaimClosed)
 	}
 }
 

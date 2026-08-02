@@ -128,7 +128,7 @@ func (l *Lease[T]) Release() bool {
 	// as active.
 	close(canon.done)
 
-	p.returnItemLocked(canon.value)
+	p.reclaimLocked(canon.value, ReclaimReleased)
 
 	p.mu.Unlock()
 
@@ -190,7 +190,7 @@ func (p *Pool[T]) expire(id LeaseID, gen uint64) {
 	// Done must close before the handoff can wake the next holder; see the
 	// matching comment in Lease.Release.
 	close(l.done)
-	p.returnItemLocked(l.value)
+	p.reclaimLocked(l.value, ReclaimExpired)
 
 	p.mu.Unlock()
 }
