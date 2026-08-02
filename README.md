@@ -38,6 +38,16 @@ defer lease.Release() // returns false if the lease already expired
 use(lease.Value())
 ```
 
+Long-running holders can extend an active lease with a fresh TTL window;
+`Renew` returns `false` once the lease has terminated and never resurrects
+it:
+
+```go
+if !lease.Renew(30 * time.Second) {
+    return errLeaseLost // expired (or pool closed) before the renewal
+}
+```
+
 ## Guarantees
 
 - At most `len(items)` active, valid leases at any time.

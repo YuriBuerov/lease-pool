@@ -47,6 +47,11 @@
 // expiry returns false and is ignored, so a stale holder cannot re-inject an
 // item that was already reclaimed and handed to someone else.
 //
+// A holder that needs more time can call Lease.Renew before expiry to start
+// a fresh TTL window. Renew returns false once the lease has terminated for
+// any reason; it never resurrects a lease, so a keep-alive loop that misses
+// its deadline fails safe.
+//
 // # The stale-holder limitation
 //
 // What the handle cannot do is revoke the Go value itself. After expiry the

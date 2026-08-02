@@ -485,7 +485,7 @@ func TestExpiryCallbackAfterCloseIsHarmless(t *testing.T) {
 	p.Close()
 	// Simulate a timer callback that had already started before Close could
 	// stop it: it must find the pool closed and reintroduce nothing.
-	p.expire(id)
+	p.expire(id, 0)
 
 	if _, err := p.Acquire(context.Background()); !errors.Is(err, ErrPoolClosed) {
 		t.Fatalf("Acquire = %v; want ErrPoolClosed", err)
@@ -545,6 +545,258 @@ func TestCloseUnblocksTTLWaiterWithoutTimer(t *testing.T) {
 	}
 }
 
+func TestRenewExtendsLease(t *testing.T) {
+	p, clock := newTTLPool([]int{1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !l.Renew(2 * time.Minute) {
+		t.Fatal("Renew of active lease = false")
+	}
+
+	if clock.count() != 2 {
+		t.Fatalf("timers = %d, want 2 (renewal must arm a fresh timer)", clock.count())
+	}
+
+	if d := clock.timer(1).d; d != 2*time.Minute {
+		t.Fatalf("renewed timer duration = %v, want 2m", d)
+	}
+
+	if clock.timer(0).fire() {
+		t.Fatal("original timer fired after Renew stopped it")
+	}
+
+	requireDoneOpen(t, l)
+
+	clock.timer(1).fire()
+	requireDoneClosed(t, l)
+
+	if got := availableLen(p); got != 1 {
+		t.Fatalf("available = %d, want 1", got)
+	}
+}
+
+// TestRenewNeutralizesStaleCallback covers the race Renew cannot prevent by
+// stopping the timer: the pre-renewal callback has already fired and is
+// blocked on the pool mutex when the renewal commits. The lease stays
+// registered across a renewal, so only the arming generation distinguishes
+// the stale callback from the live one — it must not expire the renewed
+// lease.
+func TestRenewNeutralizesStaleCallback(t *testing.T) {
+	p, _ := newTTLPool([]int{1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !l.Renew(time.Minute) {
+		t.Fatal("Renew of active lease = false")
+	}
+
+	// Deliver the generation-0 callback by hand, as if it had fired just
+	// before the renewal and lost the lock race.
+	p.expire(l.ID(), 0)
+
+	requireDoneOpen(t, l)
+	if got := availableLen(p); got != 0 {
+		t.Fatalf("available = %d, want 0 (stale callback reclaimed a renewed lease)", got)
+	}
+
+	// The current generation still expires normally.
+	p.expire(l.ID(), 1)
+	requireDoneClosed(t, l)
+
+	if got := availableLen(p); got != 1 {
+		t.Fatalf("available = %d, want 1", got)
+	}
+}
+
+// TestRenewOnCopiedLease guards the canonical-entry rule: renewing through a
+// copied handle must renew the registered lease itself. If Renew mutated only
+// the receiver, the replacement timer would carry a generation the canonical
+// entry never reaches — expiration would be silently disabled and the slot
+// leaked until an explicit release.
+func TestRenewOnCopiedLease(t *testing.T) {
+	p, clock := newTTLPool([]int{1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cp := *l
+	if !cp.Renew(2 * time.Minute) {
+		t.Fatal("Renew via copy = false")
+	}
+
+	if clock.count() != 2 {
+		t.Fatalf("timers = %d, want 2 (copy renewal must arm a fresh timer)", clock.count())
+	}
+
+	if clock.timer(0).fire() {
+		t.Fatal("original timer fired after copy renewal stopped it")
+	}
+
+	// The replacement timer must expire the canonical lease.
+	if !clock.timer(1).fire() {
+		t.Fatal("replacement timer was not armed")
+	}
+
+	requireDoneClosed(t, l)
+
+	if got := availableLen(p); got != 1 {
+		t.Fatalf("available = %d, want 1 (copy renewal leaked the slot)", got)
+	}
+
+	if l.Release() || cp.Release() {
+		t.Fatal("Release after expiry = true")
+	}
+}
+
+// TestReleaseOnStaleCopy: a copy taken before a renewal holds the superseded
+// timer; releasing through it must stop the lease's current timer via the
+// canonical entry, not the copy's stale one.
+func TestReleaseOnStaleCopy(t *testing.T) {
+	p, clock := newTTLPool([]int{1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cp := *l // becomes stale at the renewal below
+	if !l.Renew(time.Minute) {
+		t.Fatal("Renew = false")
+	}
+
+	if !cp.Release() {
+		t.Fatal("Release via stale copy = false")
+	}
+
+	requireDoneClosed(t, l)
+
+	if clock.timer(1).fire() {
+		t.Fatal("release via stale copy left the current timer armed")
+	}
+
+	if got := availableLen(p); got != 1 {
+		t.Fatalf("available = %d, want 1", got)
+	}
+}
+
+func TestRenewAfterTerminalReturnsFalse(t *testing.T) {
+	t.Run("release", func(t *testing.T) {
+		p, _ := newTTLPool([]int{1})
+		l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		l.Release()
+		if l.Renew(time.Minute) {
+			t.Fatal("Renew after Release = true")
+		}
+
+		if got := availableLen(p); got != 1 {
+			t.Fatalf("available = %d, want 1 (failed Renew changed pool state)", got)
+		}
+	})
+
+	t.Run("expiry", func(t *testing.T) {
+		p, clock := newTTLPool([]int{1})
+		l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		clock.timer(0).fire()
+		if l.Renew(time.Minute) {
+			t.Fatal("Renew after expiry = true (renewal resurrected a lease)")
+		}
+
+		if got := availableLen(p); got != 1 {
+			t.Fatalf("available = %d, want 1 (failed Renew changed pool state)", got)
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		p, _ := newTTLPool([]int{1})
+		l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		p.Close()
+		if l.Renew(time.Minute) {
+			t.Fatal("Renew after Close = true")
+		}
+	})
+}
+
+func TestRenewInvalidTTLPanics(t *testing.T) {
+	p, _ := newTTLPool([]int{1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Renew(0) did not panic")
+		}
+	}()
+
+	l.Renew(0)
+}
+
+func TestRenewExpiryRace(t *testing.T) {
+	for i := 0; i < 300; i++ {
+		p, clock := newTTLPool([]int{1})
+
+		l, err := p.AcquireWithTTL(context.Background(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tm := clock.timer(0)
+
+		var renewed bool
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() { defer wg.Done(); renewed = l.Renew(time.Minute) }()
+		go func() { defer wg.Done(); tm.fire() }()
+
+		wg.Wait()
+
+		if renewed {
+			// The renewal won; the lease must be alive even if the stale
+			// callback ran afterwards.
+			requireDoneOpen(t, l)
+
+			if got := availableLen(p); got != 0 {
+				t.Fatalf("iteration %d: available = %d, want 0", i, got)
+			}
+
+			if !l.Release() {
+				t.Fatalf("iteration %d: Release of renewed lease = false", i)
+			}
+		} else {
+			// Expiry committed before the renewal could take the lock.
+			requireDoneClosed(t, l)
+
+			if got := availableLen(p); got != 1 {
+				t.Fatalf("iteration %d: available = %d, want 1", i, got)
+			}
+		}
+	}
+}
+
 // checkAccounting asserts the conservation invariant of §18: while the pool
 // is open, available items plus active ordinary leases plus active TTL
 // leases equals capacity, at any point where the pool mutex is quiescent.
@@ -580,7 +832,7 @@ func TestMixedStressAccounting(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 
 			for i := 0; i < 60; i++ {
-				switch rng.Intn(4) {
+				switch rng.Intn(5) {
 				case 0: // ordinary acquire and release
 					v, err := p.Acquire(context.Background())
 					if err != nil {
@@ -612,6 +864,21 @@ func TestMixedStressAccounting(t *testing.T) {
 					if err == nil {
 						p.Release(v)
 					}
+				case 4: // TTL lease kept alive by renewal, then released
+					l, err := p.AcquireWithTTL(context.Background(), time.Millisecond)
+					if err != nil {
+						t.Errorf("AcquireWithTTL: %v", err)
+						return
+					}
+
+					for r := 0; r < 3; r++ {
+						if !l.Renew(time.Millisecond) {
+							break // expired first; reclamation returned the item
+						}
+						runtime.Gosched()
+					}
+
+					l.Release() // false if expiry beat the last renewal window
 				}
 
 				if i%10 == 0 {
