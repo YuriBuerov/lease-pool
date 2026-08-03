@@ -95,6 +95,10 @@
 // still owns, with reason ReclaimClosed, ignoring the result. See
 // WithReclaimer for the full contract.
 //
+// Pool.Stats returns a point-in-time occupancy snapshot (capacity,
+// available, leases, waiters, reclamations, retirements) for metrics and
+// monitoring.
+//
 // The zero value of Pool is an empty, open pool. A Pool must not be copied
 // after first use.
 package pool

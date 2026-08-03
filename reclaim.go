@@ -103,9 +103,13 @@ func (p *Pool[T]) runReclaim(item T, reason ReclaimReason) {
 
 	p.mu.Lock()
 
-	p.reclaiming--
-
 	closed := p.closed
+
+	// A disposal below keeps the item counted in Stats.Reclaiming until its
+	// callback returns; every other outcome ends the reclamation here.
+	if !closed || !ok {
+		p.reclaiming--
+	}
 
 	switch {
 	case closed:
@@ -124,5 +128,9 @@ func (p *Pool[T]) runReclaim(item T, reason ReclaimReason) {
 	// no disposal: the callback already declared that value dead.
 	if closed && ok {
 		p.reclaimer(value, ReclaimClosed)
+
+		p.mu.Lock()
+		p.reclaiming--
+		p.mu.Unlock()
 	}
 }

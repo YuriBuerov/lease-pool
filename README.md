@@ -65,6 +65,10 @@ The reason is `ReclaimReleased`, `ReclaimExpired`, or `ReclaimClosed`; on
 close the callback runs synchronously as a disposer and its result is
 ignored.
 
+Observability — `p.Stats()` returns a consistent occupancy snapshot
+(capacity, available, leases, waiters, reclamations, retirements) for
+metrics and capacity monitoring.
+
 ## Guarantees
 
 - At most `len(items)` active, valid leases at any time.

@@ -663,6 +663,91 @@ func TestSettleCancelled(t *testing.T) {
 	})
 }
 
+func TestStatsLifecycle(t *testing.T) {
+	p := New([]int{1, 2, 3})
+
+	assertStats := func(want Stats) {
+		t.Helper()
+		if got := p.Stats(); got != want {
+			t.Fatalf("Stats = %+v, want %+v", got, want)
+		}
+	}
+
+	assertStats(Stats{Capacity: 3, Available: 3})
+
+	v1, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStats(Stats{Capacity: 3, Available: 2, OrdinaryLeases: 1})
+
+	l, err := p.AcquireWithTTL(context.Background(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStats(Stats{Capacity: 3, Available: 1, OrdinaryLeases: 1, TTLLeases: 1})
+
+	if _, err := p.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan int, 1)
+	go func() {
+		v, err := p.Acquire(context.Background())
+		if err != nil {
+			t.Errorf("waiter: %v", err)
+			return
+		}
+		got <- v
+	}()
+	waitForWaiters(t, p, 1)
+	assertStats(Stats{Capacity: 3, OrdinaryLeases: 2, TTLLeases: 1, Waiting: 1})
+
+	p.Release(v1) // direct handoff: ordinary count is unchanged, waiter gone
+	recv(t, got)
+	assertStats(Stats{Capacity: 3, OrdinaryLeases: 2, TTLLeases: 1})
+
+	if !l.Release() {
+		t.Fatal("lease Release = false")
+	}
+	assertStats(Stats{Capacity: 3, Available: 1, OrdinaryLeases: 2})
+
+	p.Close()
+	assertStats(Stats{Capacity: 3, Closed: true})
+}
+
+func TestStatsCancelledWaiter(t *testing.T) {
+	p := New[int](nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() {
+		_, err := p.Acquire(ctx)
+		errc <- err
+	}()
+	waitForWaiters(t, p, 1)
+
+	if got := p.Stats().Waiting; got != 1 {
+		t.Fatalf("Waiting = %d, want 1", got)
+	}
+
+	cancel()
+	if err := recv(t, errc); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Acquire = %v; want Canceled", err)
+	}
+
+	if got := p.Stats().Waiting; got != 0 {
+		t.Fatalf("Waiting after cancellation = %d, want 0", got)
+	}
+}
+
+func TestStatsZeroValuePool(t *testing.T) {
+	var p Pool[int]
+	if got := p.Stats(); got != (Stats{}) {
+		t.Fatalf("zero-value Stats = %+v, want zero", got)
+	}
+}
+
 func TestReleaseUnmatchedPanics(t *testing.T) {
 	p := New([]int{1})
 	defer func() {

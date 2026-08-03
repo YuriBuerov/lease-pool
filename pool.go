@@ -14,6 +14,10 @@ type Pool[T any] struct {
 	mu     sync.Mutex
 	closed bool
 
+	// capacity is the number of items supplied at construction; fixed for
+	// the pool's lifetime.
+	capacity int
+
 	// items holds the currently available values in FIFO order.
 	//
 	// Invariant: items is non-empty only while no waiter is queued. Waiters
@@ -22,8 +26,10 @@ type Pool[T any] struct {
 	// available item here implies the waiter queue is empty (no barging).
 	items []T
 
-	// head and tail form the FIFO queue of blocked acquirers.
+	// head and tail form the FIFO queue of blocked acquirers; waiting is its
+	// length, maintained by the queue helpers.
 	head, tail *waiter[T]
+	waiting    int
 
 	// ordinary counts outstanding ordinary (Acquire/Release) leases.
 	ordinary int
@@ -88,7 +94,7 @@ type waiter[T any] struct {
 // zero values are allowed and count as distinct capacity entries. New(nil)
 // creates an open pool with capacity zero.
 func New[T any](items []T) *Pool[T] {
-	p := &Pool[T]{}
+	p := &Pool[T]{capacity: len(items)}
 
 	if len(items) > 0 {
 		p.items = make([]T, len(items))
@@ -289,6 +295,7 @@ func (p *Pool[T]) Close() {
 	}
 
 	p.head, p.tail = nil, nil
+	p.waiting = 0
 
 	// Collect everything the pool still owns so a configured reclaimer can
 	// dispose it once the critical section ends.
@@ -308,6 +315,10 @@ func (p *Pool[T]) Close() {
 		}
 	}
 
+	// Keep pending disposals visible to Stats.Reclaiming while their
+	// callbacks run below.
+	p.reclaiming += len(disposables)
+
 	p.leases = nil
 	p.items = nil
 	p.ordinary = 0
@@ -322,9 +333,55 @@ func (p *Pool[T]) Close() {
 	}
 
 	// Disposal callbacks run unlocked; their results are ignored because
-	// nothing returns to a closed pool.
+	// nothing returns to a closed pool. Each disposal stays counted in
+	// Stats.Reclaiming until its callback returns.
 	for _, v := range disposables {
 		p.reclaimer(v, ReclaimClosed)
+
+		p.mu.Lock()
+		p.reclaiming--
+		p.mu.Unlock()
+	}
+}
+
+// Stats is a point-in-time snapshot of pool occupancy.
+//
+// While the pool is open and callers follow the API contract,
+// Available + OrdinaryLeases + TTLLeases + Reclaiming + Retired == Capacity.
+// Capacity is fixed for the pool's lifetime; Capacity - Retired is the
+// effective capacity remaining after reclaimer retirements. After Close, the
+// occupancy counters drop to zero — Reclaiming last, once every callback,
+// ReclaimClosed disposals included, has returned — while Capacity and
+// Retired keep their values. Reclaiming == 0 with Closed set therefore
+// means no reclaimer code is running for this pool.
+type Stats struct {
+	Capacity       int  // number of items supplied at construction
+	Available      int  // items ready to be acquired
+	OrdinaryLeases int  // outstanding Acquire leases
+	TTLLeases      int  // active AcquireWithTTL leases
+	Reclaiming     int  // items inside reclaimer callbacks, disposals included
+	Retired        int  // slots permanently removed by the reclaimer
+	Waiting        int  // acquirers blocked waiting for an item
+	Closed         bool // whether Close has been called
+}
+
+// Stats returns a consistent snapshot of the pool's occupancy counters,
+// taken under the pool lock. It is intended for metrics, debugging, and
+// capacity monitoring; under concurrency the snapshot is stale as soon as it
+// is returned.
+func (p *Pool[T]) Stats() Stats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return Stats{
+		Capacity:       p.capacity,
+		Available:      len(p.items),
+		OrdinaryLeases: p.ordinary,
+		TTLLeases:      len(p.leases),
+		Reclaiming:     p.reclaiming,
+		Retired:        p.retired,
+		Waiting:        p.waiting,
+		Closed:         p.closed,
 	}
 }
 
@@ -373,6 +430,7 @@ func (p *Pool[T]) enqueueWaiterLocked(w *waiter[T]) {
 	}
 
 	p.tail = w
+	p.waiting++
 }
 
 func (p *Pool[T]) dequeueWaiterLocked() *waiter[T] {
@@ -382,6 +440,7 @@ func (p *Pool[T]) dequeueWaiterLocked() *waiter[T] {
 		return nil
 	}
 
+	p.waiting--
 	p.head = w.next
 
 	if p.head != nil {
@@ -411,4 +470,5 @@ func (p *Pool[T]) removeWaiterLocked(w *waiter[T]) {
 	}
 
 	w.prev, w.next = nil, nil
+	p.waiting--
 }

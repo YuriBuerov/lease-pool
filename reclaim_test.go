@@ -311,6 +311,14 @@ func TestReclaimInFlightAtCloseIsDisposed(t *testing.T) {
 	p.Release(v) // reclamation starts and blocks on the gate
 
 	p.Close() // owns nothing yet; must not wait for the in-flight reclamation
+
+	// The gated callback (and its coming disposal) must stay visible to
+	// monitoring: Closed with Reclaiming 0 has to mean "no reclaimer code
+	// is running".
+	if got := p.Stats(); got != (Stats{Capacity: 1, Reclaiming: 1, Closed: true}) {
+		t.Fatalf("Stats with reclamation in flight after Close = %+v", got)
+	}
+
 	close(gate)
 
 	deadline := time.Now().Add(testTimeout)
@@ -401,6 +409,80 @@ func TestRetireInFlightAtCloseNotDisposed(t *testing.T) {
 
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("reclaimer called %d times, want 1 (retired value must not be disposed again)", n)
+	}
+}
+
+func TestStatsReclaimingAndRetired(t *testing.T) {
+	gate := make(chan struct{})
+
+	p := NewWithOptions([]int{1}, WithReclaimer(func(int, ReclaimReason) (int, bool) {
+		<-gate
+		return 0, false // retire
+	}))
+
+	v, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.Release(v)
+
+	if got := p.Stats(); got.Reclaiming != 1 || got.Retired != 0 || got.Available != 0 {
+		t.Fatalf("Stats during reclamation = %+v", got)
+	}
+
+	close(gate)
+
+	deadline := time.Now().Add(testTimeout)
+	for {
+		got := p.Stats()
+		if got.Reclaiming == 0 {
+			want := Stats{Capacity: 1, Retired: 1}
+			if got != want {
+				t.Fatalf("Stats after retirement = %+v, want %+v", got, want)
+			}
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("reclamation never finished")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestStatsCountsCloseDisposals: the synchronous ReclaimClosed callbacks run
+// by Close must be visible in Stats.Reclaiming while they execute, so a
+// shutdown gate can wait for disposal to finish.
+func TestStatsCountsCloseDisposals(t *testing.T) {
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 2)
+
+	p := NewWithOptions([]int{1, 2}, WithReclaimer(func(v int, _ ReclaimReason) (int, bool) {
+		entered <- struct{}{}
+		<-gate
+		return v, true
+	}))
+
+	closedc := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closedc)
+	}()
+
+	// Close disposes the two available items one at a time; while the first
+	// callback is running, both disposals are still pending.
+	recv(t, entered)
+	if got := p.Stats(); got != (Stats{Capacity: 2, Reclaiming: 2, Closed: true}) {
+		t.Fatalf("Stats during close disposal = %+v", got)
+	}
+
+	close(gate)
+	recv(t, closedc)
+
+	if got := p.Stats(); got != (Stats{Capacity: 2, Closed: true}) {
+		t.Fatalf("Stats after close disposal = %+v", got)
 	}
 }
 
